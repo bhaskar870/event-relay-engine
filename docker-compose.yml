@@ -1,0 +1,51 @@
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: event_relay_db
+    environment:
+      POSTGRES_DB: event_relay
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: event_relay_dev_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d event_relay"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: .
+    container_name: event_relay_api
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    environment:
+      DB_NAME: event_relay
+      DB_USER: postgres
+      DB_PASSWORD: event_relay_dev_password
+      DB_HOST: db
+      DB_PORT: 5432
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    build: .
+    container_name: event_relay_worker
+    command: python -u worker.py
+    environment:
+      DB_NAME: event_relay
+      DB_USER: postgres
+      DB_PASSWORD: event_relay_dev_password
+      DB_HOST: db
+      DB_PORT: 5432
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
