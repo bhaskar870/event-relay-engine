@@ -185,9 +185,6 @@ class EventDetailResponse(BaseModel):
     attempts: List[DeliveryAttemptOut]
 
 
-# ============================================================================
-# 6. API ROUTE 3: Inspect Event Status & Delivery Attempt History
-# ============================================================================
 @app.get(
     "/events/{event_id}",
     response_model=EventDetailResponse,
@@ -230,9 +227,6 @@ def get_event_details(event_id: UUID):
     return EventDetailResponse(**event, attempts=attempts)
 
 
-# ============================================================================
-# 7. API ROUTE 4: Manually Replay a Failed Event
-# ============================================================================
 @app.post(
     "/events/{event_id}/retry",
     response_model=EventIngestResponse,
