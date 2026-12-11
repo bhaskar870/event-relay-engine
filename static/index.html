@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Event Relay Engine — Developer Console</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+          colors: {
+            obsidian: '#09090b',
+            surface: '#111114',
+            panel: '#18181c',
+            border: '#27272a',
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    body { background-color: #09090b; color: #f4f4f5; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #111114; }
+    ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
+
+  <!-- Top Navigation Bar -->
+  <header class="border-b border-border bg-surface/80 backdrop-blur sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <div class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></div>
+        <span class="font-semibold tracking-tight text-zinc-100">Event Relay Engine</span>
+        <span class="text-xs font-mono px-2 py-0.5 rounded bg-zinc-800 text-zinc-400 border border-zinc-700/70">v0.2.0</span>
+      </div>
+      <div class="flex items-center gap-4 text-xs">
+        <div class="flex items-center gap-2 text-zinc-400">
+          <span id="live-indicator" class="inline-block w-2 h-2 rounded-full bg-emerald-500"></span>
+          <span id="sync-status" class="font-mono">Live Sync (3s)</span>
+        </div>
+        <button onclick="togglePolling()" id="poll-btn" class="px-2.5 py-1 rounded border border-border bg-panel hover:bg-zinc-800 text-zinc-300 font-mono transition">
+          Pause
+        </button>
+        <a href="/docs" target="_blank" class="px-2.5 py-1 rounded border border-border bg-panel hover:bg-zinc-800 text-zinc-300 font-mono transition">
+          API Docs ↗
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+
+    <!-- Toast Notification Banner -->
+    <div id="toast" class="hidden fixed bottom-5 right-5 z-50 max-w-md px-4 py-3 rounded-lg border shadow-2xl font-mono text-xs transition-all"></div>
+
+    <!-- KPI Metrics Strip -->
+    <section class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      <div class="bg-surface border border-border rounded-lg p-4">
+        <div class="text-xs text-zinc-400 font-medium">Total Events</div>
+        <div id="stat-total" class="text-2xl font-mono font-semibold text-zinc-100 mt-1">0</div>
+      </div>
+      <div class="bg-surface border border-border rounded-lg p-4">
+        <div class="text-xs text-emerald-400 font-medium">Delivered</div>
+        <div id="stat-delivered" class="text-2xl font-mono font-semibold text-emerald-400 mt-1">0</div>
+      </div>
+      <div class="bg-surface border border-border rounded-lg p-4">
+        <div class="text-xs text-amber-400 font-medium">Retrying</div>
+        <div id="stat-retrying" class="text-2xl font-mono font-semibold text-amber-400 mt-1">0</div>
+      </div>
+      <div class="bg-surface border border-border rounded-lg p-4">
+        <div class="text-xs text-sky-400 font-medium">Pending</div>
+        <div id="stat-pending" class="text-2xl font-mono font-semibold text-sky-400 mt-1">0</div>
+      </div>
+      <div class="bg-surface border border-border rounded-lg p-4 col-span-2 sm:col-span-1">
+        <div class="text-xs text-rose-400 font-medium">Failed (DLQ)</div>
+        <div id="stat-failed" class="text-2xl font-mono font-semibold text-rose-400 mt-1">0</div>
+      </div>
+    </section>
+
+    <!-- Control Plane: Endpoint Registration + Event Producer -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+      <!-- Left Column: Endpoints Manager (5 cols) -->
+      <div class="lg:col-span-5 bg-surface border border-border rounded-lg p-5 flex flex-col justify-between space-y-5">
+        <div>
+          <div class="flex items-center justify-between mb-1">
+            <h2 class="text-sm font-semibold text-zinc-100">1. Webhook Destinations</h2>
+            <span id="endpoint-count" class="text-xs font-mono text-zinc-500">0 active</span>
+          </div>
+          <p class="text-xs text-zinc-400 mb-4">Register target URLs. Each endpoint receives a unique 32-byte HMAC signing secret.</p>
+
+          <form id="endpoint-form" class="flex gap-2">
+            <input
+              type="url"
+              id="target-url-input"
+              required
+              placeholder="https://httpbin.org/post"
+              class="flex-1 bg-obsidian border border-border rounded-md px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-emerald-500"
+            />
+            <button
+              type="submit"
+              class="px-3.5 py-2 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs transition whitespace-nowrap"
+            >
+              + Register
+            </button>
+          </form>
+
+          <!-- Quick Preset URLs -->
+          <div class="flex flex-wrap gap-1.5 mt-2.5">
+            <button type="button" onclick="setPresetUrl('https://httpbin.org/post')" class="text-[11px] font-mono px-2 py-0.5 rounded bg-panel hover:bg-zinc-800 text-zinc-400 border border-border transition">
+              httpbin 200 OK
+            </button>
+            <button type="button" onclick="setPresetUrl('https://httpbin.org/status/500')" class="text-[11px] font-mono px-2 py-0.5 rounded bg-panel hover:bg-zinc-800 text-zinc-400 border border-border transition">
+              httpbin 500 Fail
+            </button>
+            <button type="button" onclick="setPresetUrl('http://127.0.0.1:8001/webhook')" class="text-[11px] font-mono px-2 py-0.5 rounded bg-panel hover:bg-zinc-800 text-zinc-400 border border-border transition">
+              Local Receiver :8001
+            </button>
+          </div>
+        </div>
+
+        <!-- Registered Endpoints List -->
+        <div class="space-y-2 max-h-64 overflow-y-auto pr-1" id="endpoints-list">
+          <div class="text-xs text-zinc-500 font-mono py-6 text-center border border-dashed border-border rounded-md">
+            Loading endpoints...
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column: Event Dispatch Console (7 cols) -->
+      <div class="lg:col-span-7 bg-surface border border-border rounded-lg p-5 space-y-4">
+        <div class="flex items-center justify-between">
+          <div>
+            <h2 class="text-sm font-semibold text-zinc-100">2. Dispatch Test Event</h2>
+            <p class="text-xs text-zinc-400">Simulate a producer publishing an idempotent webhook event.</p>
+          </div>
+          <button type="button" onclick="generateNewKey()" class="text-xs font-mono px-2.5 py-1 rounded bg-panel hover:bg-zinc-800 text-zinc-300 border border-border transition">
+            ↻ New Key
+          </button>
+        </div>
+
+        <form id="event-form" class="space-y-3">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs text-zinc-400 mb-1">Target Endpoint</label>
+              <select
+                id="event-endpoint-select"
+                required
+                class="w-full bg-obsidian border border-border rounded-md px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:border-emerald-500"
+              >
+                <option value="">Select an endpoint...</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs text-zinc-400 mb-1">Idempotency-Key Header</label>
+              <input
+                type="text"
+                id="idempotency-key-input"
+                required
+                class="w-full bg-obsidian border border-border rounded-md px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div class="flex justify-between items-center mb-1">
+              <label class="text-xs text-zinc-400">JSON Event Payload</label>
+              <span class="text-[11px] font-mono text-zinc-500">Signed via HMAC-SHA256 on delivery</span>
+            </div>
+            <textarea
+              id="payload-input"
+              rows="5"
+              required
+              class="w-full bg-obsidian border border-border rounded-md p-3 text-xs font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
+            >{
+  "event": "payment.succeeded",
+  "order_id": "ord_98421",
+  "amount": 4999,
+  "currency": "INR"
+}</textarea>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span class="text-[11px] text-zinc-500">Tip: Click "Send Event" twice with the same key to test atomic deduplication.</span>
+            <button
+              type="submit"
+              class="px-4 py-2 rounded-md bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-xs transition"
+            >
+              Send Event →
+            </button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Live Delivery Stream Table -->
+    <section class="bg-surface border border-border rounded-lg overflow-hidden">
+      <div class="px-5 py-4 border-b border-border flex items-center justify-between">
+        <div>
+          <h2 class="text-sm font-semibold text-zinc-100">3. Live Delivery Stream</h2>
+          <p class="text-xs text-zinc-400">Click any event row to inspect payload and chronological attempt logs.</p>
+        </div>
+        <button onclick="refreshAll()" class="text-xs font-mono px-3 py-1.5 rounded bg-panel hover:bg-zinc-800 text-zinc-300 border border-border transition">
+          Refresh Now
+        </button>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr class="border-b border-border bg-panel/60 text-[11px] font-mono uppercase text-zinc-400">
+              <th class="py-2.5 px-4">Status</th>
+              <th class="py-2.5 px-4">Event ID</th>
+              <th class="py-2.5 px-4">Idempotency Key</th>
+              <th class="py-2.5 px-4">Target URL</th>
+              <th class="py-2.5 px-4">Attempts</th>
+              <th class="py-2.5 px-4">Created</th>
+              <th class="py-2.5 px-4 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="events-tbody" class="divide-y divide-border text-xs font-mono">
+            <tr>
+              <td colspan="7" class="py-8 text-center text-zinc-500">Loading events...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Event Detail & Attempt Audit Modal -->
+  <div id="detail-modal" class="hidden fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-surface border border-border rounded-xl max-w-2xl w-full max-h-[85vh] flex flex-col shadow-2xl">
+      <div class="px-5 py-4 border-b border-border flex items-center justify-between">
+        <div>
+          <h3 class="text-sm font-semibold text-zinc-100">Event Audit Log</h3>
+          <p id="modal-event-id" class="text-xs font-mono text-zinc-400 mt-0.5"></p>
+        </div>
+        <button onclick="closeModal()" class="text-zinc-400 hover:text-zinc-100 font-mono text-sm px-2 py-1">✕</button>
+      </div>
+
+      <div class="p-5 overflow-y-auto space-y-5 text-xs">
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-obsidian border border-border rounded-lg p-3 font-mono">
+          <div>
+            <span class="text-zinc-500 block text-[11px]">STATUS</span>
+            <span id="modal-status" class="font-semibold"></span>
+          </div>
+          <div>
+            <span class="text-zinc-500 block text-[11px]">IDEMPOTENCY KEY</span>
+            <span id="modal-key" class="text-zinc-200"></span>
+          </div>
+          <div>
+            <span class="text-zinc-500 block text-[11px]">ATTEMPTS</span>
+            <span id="modal-attempts-count" class="text-zinc-200"></span>
+          </div>
+        </div>
+
+        <div>
+          <h4 class="text-zinc-400 font-medium mb-1.5">Stored JSON Payload</h4>
+          <pre id="modal-payload" class="bg-obsidian border border-border rounded-lg p-3 font-mono text-emerald-300 overflow-x-auto"></pre>
+        </div>
+
+        <div>
+          <h4 class="text-zinc-400 font-medium mb-2">Delivery Attempts History</h4>
+          <div id="modal-attempts-list" class="space-y-2"></div>
+        </div>
+      </div>
+
+      <div class="px-5 py-3 border-t border-border bg-panel/50 flex justify-between items-center rounded-b-xl">
+        <button id="modal-replay-btn" class="px-3.5 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs transition">
+          ↻ Replay Event
+        </button>
+        <button onclick="closeModal()" class="px-3.5 py-1.5 rounded border border-border bg-panel hover:bg-zinc-800 text-zinc-300 text-xs">
+          Close
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let pollingActive = true;
+    let pollTimer = null;
+
+    function showToast(message, type = 'success') {
+      const toast = document.getElementById('toast');
+      toast.textContent = message;
+      toast.className = 'fixed bottom-5 right-5 z-50 max-w-md px-4 py-3 rounded-lg border shadow-2xl font-mono text-xs transition-all';
+      if (type === 'error') {
+        toast.classList.add('bg-rose-950/90', 'border-rose-700', 'text-rose-200');
+      } else if (type === 'warn') {
+        toast.classList.add('bg-amber-950/90', 'border-amber-700', 'text-amber-200');
+      } else {
+        toast.classList.add('bg-emerald-950/90', 'border-emerald-700', 'text-emerald-200');
+      }
+      toast.classList.remove('hidden');
+      setTimeout(() => toast.classList.add('hidden'), 3500);
+    }
+
+    function generateNewKey() {
+      const rand = Math.random().toString(36).substring(2, 8);
+      document.getElementById('idempotency-key-input').value = `evt_${Date.now().toString().slice(-5)}_${rand}`;
+    }
+
+    function setPresetUrl(url) {
+      document.getElementById('target-url-input').value = url;
+    }
+
+    function copyText(text, label = 'Copied') {
+      navigator.clipboard.writeText(text);
+      showToast(`${label}: ${text.slice(0, 24)}...`);
+    }
+
+    function statusBadge(status) {
+      const styles = {
+        delivered: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+        retrying:  'bg-amber-500/15 text-amber-400 border-amber-500/30',
+        pending:   'bg-sky-500/15 text-sky-400 border-sky-500/30',
+        failed:    'bg-rose-500/15 text-rose-400 border-rose-500/30',
+      };
+      const cls = styles[status] || 'bg-zinc-800 text-zinc-300 border-zinc-700';
+      return `<span class="inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-medium uppercase ${cls}">${status}</span>`;
+    }
+
+    function formatTime(isoStr) {
+      if (!isoStr) return '-';
+      const d = new Date(isoStr);
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+
+    async function fetchEndpoints() {
+      const res = await fetch('/endpoints');
+      const endpoints = await res.json();
+
+      document.getElementById('endpoint-count').textContent = `${endpoints.length} registered`;
+
+      const listEl = document.getElementById('endpoints-list');
+      const selectEl = document.getElementById('event-endpoint-select');
+      const currentSelected = selectEl.value;
+
+      if (endpoints.length === 0) {
+        listEl.innerHTML = `<div class="text-xs text-zinc-500 font-mono py-6 text-center border border-dashed border-border rounded-md">No endpoints registered yet.</div>`;
+        selectEl.innerHTML = `<option value="">Register an endpoint first...</option>`;
+        return;
+      }
+
+      listEl.innerHTML = endpoints.map(ep => `
+        <div class="bg-obsidian border border-border rounded-md p-3 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-mono text-zinc-200 truncate" title="${ep.target_url}">${ep.target_url}</span>
+            <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">ACTIVE</span>
+          </div>
+          <div class="flex items-center justify-between text-[11px] font-mono text-zinc-500">
+            <span>ID: ${ep.id.slice(0, 8)}...</span>
+            <div class="flex gap-2">
+              <button onclick="copyText('${ep.id}', 'Endpoint ID')" class="hover:text-zinc-300 underline">Copy ID</button>
+              <button onclick="copyText('${ep.secret_key}', 'Secret Key')" class="text-emerald-400 hover:text-emerald-300 underline">Copy Secret</button>
+            </div>
+          </div>
+        </div>
+      `).join('');
+
+      selectEl.innerHTML = endpoints.map(ep =>
+        `<option value="${ep.id}">${ep.target_url} (${ep.id.slice(0, 8)})</option>`
+      ).join('');
+
+      if (currentSelected && endpoints.some(e => e.id === currentSelected)) {
+        selectEl.value = currentSelected;
+      }
+    }
+
+    async function fetchEvents() {
+      const res = await fetch('/events?limit=50');
+      const events = await res.json();
+
+      // Update KPI counters
+      document.getElementById('stat-total').textContent = events.length;
+      document.getElementById('stat-delivered').textContent = events.filter(e => e.status === 'delivered').length;
+      document.getElementById('stat-retrying').textContent = events.filter(e => e.status === 'retrying').length;
+      document.getElementById('stat-pending').textContent = events.filter(e => e.status === 'pending').length;
+      document.getElementById('stat-failed').textContent = events.filter(e => e.status === 'failed').length;
+
+      const tbody = document.getElementById('events-tbody');
+      if (events.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-zinc-500">No events dispatched yet. Send one above!</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = events.map(ev => `
+        <tr onclick="openEventModal('${ev.id}')" class="hover:bg-panel/70 cursor-pointer transition">
+          <td class="py-3 px-4">${statusBadge(ev.status)}</td>
+          <td class="py-3 px-4 text-zinc-300">${ev.id.slice(0, 8)}...</td>
+          <td class="py-3 px-4 text-zinc-200">${ev.idempotency_key}</td>
+          <td class="py-3 px-4 text-zinc-400 max-w-xs truncate">${ev.target_url}</td>
+          <td class="py-3 px-4 text-zinc-300">${ev.attempt_count} / 3</td>
+          <td class="py-3 px-4 text-zinc-500">${formatTime(ev.created_at)}</td>
+          <td class="py-3 px-4 text-right" onclick="event.stopPropagation()">
+            <button
+              onclick="replayEvent('${ev.id}')"
+              class="px-2.5 py-1 rounded border border-border bg-panel hover:bg-zinc-800 text-zinc-200 text-[11px] transition"
+            >
+              ↻ Replay
+            </button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    async function replayEvent(eventId) {
+      const res = await fetch(`/events/${eventId}/retry`, { method: 'POST' });
+      if (res.ok) {
+        showToast(`Queued Event ${eventId.slice(0, 8)}... for replay`);
+        await fetchEvents();
+      } else {
+        showToast('Failed to replay event', 'error');
+      }
+    }
+
+    async function openEventModal(eventId) {
+      const res = await fetch(`/events/${eventId}`);
+      if (!res.ok) return;
+      const data = await res.json();
+
+      document.getElementById('modal-event-id').textContent = data.id;
+      document.getElementById('modal-status').innerHTML = statusBadge(data.status);
+      document.getElementById('modal-key').textContent = data.idempotency_key;
+      document.getElementById('modal-attempts-count').textContent = `${data.attempt_count} / 3`;
+      document.getElementById('modal-payload').textContent = JSON.stringify(data.payload, null, 2);
+
+      const attemptsList = document.getElementById('modal-attempts-list');
+      if (data.attempts.length === 0) {
+        attemptsList.innerHTML = `<div class="text-zinc-500 font-mono bg-obsidian border border-border rounded-lg p-3">Waiting for worker pickup...</div>`;
+      } else {
+        attemptsList.innerHTML = data.attempts.map(att => {
+          const ok = att.response_status && att.response_status >= 200 && att.response_status < 300;
+          return `
+            <div class="bg-obsidian border border-border rounded-lg p-3 font-mono flex items-center justify-between">
+              <div>
+                <span class="text-zinc-300 font-semibold">Attempt #${att.attempt_number}</span>
+                <span class="text-zinc-500 ml-2">${formatTime(att.attempted_at)}</span>
+                ${att.error_message ? `<div class="text-rose-400 text-[11px] mt-1">${att.error_message}</div>` : ''}
+              </div>
+              <span class="px-2 py-0.5 rounded text-[11px] ${ok ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'}">
+                ${att.response_status ? `HTTP ${att.response_status}` : 'NETWORK ERR'}
+              </span>
+            </div>
+          `;
+        }).join('');
+      }
+
+      document.getElementById('modal-replay-btn').onclick = async () => {
+        await replayEvent(data.id);
+        closeModal();
+      };
+
+      document.getElementById('detail-modal').classList.remove('hidden');
+    }
+
+    function closeModal() {
+      document.getElementById('detail-modal').classList.add('hidden');
+    }
+
+    document.getElementById('endpoint-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('target-url-input');
+      const res = await fetch('/endpoints', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_url: input.value.trim() }),
+      });
+
+      if (res.ok) {
+        input.value = '';
+        showToast('Endpoint registered with new HMAC secret');
+        await fetchEndpoints();
+      } else {
+        const err = await res.json();
+        showToast(err.detail || 'Invalid URL', 'error');
+      }
+    });
+
+    document.getElementById('event-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const endpointId = document.getElementById('event-endpoint-select').value;
+      const idemKey = document.getElementById('idempotency-key-input').value.trim();
+      const rawPayload = document.getElementById('payload-input').value;
+
+      let parsedPayload;
+      try {
+        parsedPayload = JSON.parse(rawPayload);
+      } catch {
+        showToast('Invalid JSON in payload editor', 'error');
+        return;
+      }
+
+      const res = await fetch(`/events/${endpointId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idemKey,
+        },
+        body: JSON.stringify({ payload: parsedPayload }),
+      });
+
+      const data = await res.json();
+      if (res.ok) {
+        if (data.duplicate) {
+          showToast(`Duplicate blocked! Returned existing Event ${data.event_id.slice(0, 8)}...`, 'warn');
+        } else {
+          showToast(`Event ${data.event_id.slice(0, 8)}... queued for delivery`);
+        }
+        await fetchEvents();
+      } else {
+        showToast(data.detail || 'Failed to ingest event', 'error');
+      }
+    });
+
+    async function refreshAll() {
+      await Promise.all([fetchEndpoints(), fetchEvents()]);
+    }
+
+    function togglePolling() {
+      pollingActive = !pollingActive;
+      const btn = document.getElementById('poll-btn');
+      const status = document.getElementById('sync-status');
+      const dot = document.getElementById('live-indicator');
+      if (pollingActive) {
+        btn.textContent = 'Pause';
+        status.textContent = 'Live Sync (3s)';
+        dot.className = 'inline-block w-2 h-2 rounded-full bg-emerald-500';
+      } else {
+        btn.textContent = 'Resume';
+        status.textContent = 'Sync Paused';
+        dot.className = 'inline-block w-2 h-2 rounded-full bg-zinc-500';
+      }
+    }
+
+    // Boot
+    generateNewKey();
+    refreshAll();
+    pollTimer = setInterval(() => {
+      if (pollingActive) fetchEvents();
+    }, 3000);
+  </script>
+</body>
+</html>

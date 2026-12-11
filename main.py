@@ -1,7 +1,9 @@
 import ctypes
 import os
 import secrets
-from typing import Any, Dict, Optional
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 # Pre-load PostgreSQL's libpq.dll on Windows so psycopg finds it in any terminal
@@ -13,19 +15,19 @@ if os.name == "nt" and os.path.exists(PG_LIBPQ):
 import psycopg
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, status
+from fastapi.responses import FileResponse
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, HttpUrl
 
-from datetime import datetime
-from typing import List
-
 load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
 
 app = FastAPI(
     title="Event Relay Engine",
     description="Reliable webhook ingestion and delivery service",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 DB_CONFIG = {
@@ -41,6 +43,9 @@ def get_db_connection():
     return psycopg.connect(**DB_CONFIG, row_factory=dict_row)
 
 
+# ============================================================================
+# PYDANTIC SCHEMAS
+# ============================================================================
 class EndpointCreate(BaseModel):
     target_url: HttpUrl
 
@@ -50,6 +55,7 @@ class EndpointResponse(BaseModel):
     target_url: str
     secret_key: str
     is_active: bool
+    created_at: Optional[datetime] = None
 
 
 class EventIngestRequest(BaseModel):
@@ -62,16 +68,72 @@ class EventIngestResponse(BaseModel):
     duplicate: bool
 
 
+class EventSummaryResponse(BaseModel):
+    id: UUID
+    endpoint_id: UUID
+    target_url: str
+    idempotency_key: str
+    status: str
+    attempt_count: int
+    next_retry_at: datetime
+    created_at: datetime
+
+
+class DeliveryAttemptOut(BaseModel):
+    attempt_number: int
+    response_status: Optional[int]
+    error_message: Optional[str]
+    attempted_at: datetime
+
+
+class EventDetailResponse(BaseModel):
+    id: UUID
+    endpoint_id: UUID
+    idempotency_key: str
+    status: str
+    attempt_count: int
+    next_retry_at: datetime
+    created_at: datetime
+    payload: Dict[str, Any]
+    attempts: List[DeliveryAttemptOut]
+
+
+# ============================================================================
+# FRONTEND CONSOLE ROUTE
+# ============================================================================
+@app.get("/", include_in_schema=False)
+def serve_dashboard():
+    return FileResponse(BASE_DIR / "static" / "index.html")
+
+
+# ============================================================================
+# ENDPOINT ROUTES
+# ============================================================================
+@app.get(
+    "/endpoints",
+    response_model=List[EndpointResponse],
+)
+def list_endpoints():
+    """Returns all registered webhook destinations ordered newest first."""
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, target_url, secret_key, is_active, created_at
+                FROM endpoints
+                ORDER BY created_at DESC;
+                """
+            )
+            return cur.fetchall()
+
+
 @app.post(
     "/endpoints",
     response_model=EndpointResponse,
     status_code=status.HTTP_201_CREATED,
 )
 def create_endpoint(body: EndpointCreate):
-    """
-    Registers a destination URL where events will be delivered.
-    Generates a cryptographically secure 32-byte hex secret key automatically.
-    """
+    """Registers a destination URL and generates a 32-byte hex secret key."""
     generated_secret = secrets.token_hex(32)
 
     with get_db_connection() as conn:
@@ -80,7 +142,7 @@ def create_endpoint(body: EndpointCreate):
                 """
                 INSERT INTO endpoints (target_url, secret_key)
                 VALUES (%s, %s)
-                RETURNING id, target_url, secret_key, is_active;
+                RETURNING id, target_url, secret_key, is_active, created_at;
                 """,
                 (str(body.target_url), generated_secret),
             )
@@ -88,6 +150,39 @@ def create_endpoint(body: EndpointCreate):
             conn.commit()
 
     return new_endpoint
+
+
+# ============================================================================
+# EVENT INGESTION, LISTING, INSPECTION & REPLAY ROUTES
+# ============================================================================
+@app.get(
+    "/events",
+    response_model=List[EventSummaryResponse],
+)
+def list_events(limit: int = 50):
+    """Returns recent webhook events joined with their target endpoint URL."""
+    safe_limit = max(1, min(limit, 200))
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    e.id,
+                    e.endpoint_id,
+                    ep.target_url,
+                    e.idempotency_key,
+                    e.status,
+                    e.attempt_count,
+                    e.next_retry_at,
+                    e.created_at
+                FROM events e
+                JOIN endpoints ep ON e.endpoint_id = ep.id
+                ORDER BY e.created_at DESC
+                LIMIT %s;
+                """,
+                (safe_limit,),
+            )
+            return cur.fetchall()
 
 
 @app.post(
@@ -102,8 +197,7 @@ def ingest_event(
 ):
     """
     Receives an event for a specific endpoint_id and stores it safely.
-    If the same Idempotency-Key was already processed for this endpoint,
-    returns the existing event instead of creating a duplicate.
+    Returns the original event with duplicate=True if Idempotency-Key already exists.
     """
     if not idempotency_key or not idempotency_key.strip():
         raise HTTPException(
@@ -166,34 +260,12 @@ def ingest_event(
             )
 
 
-class DeliveryAttemptOut(BaseModel):
-    attempt_number: int
-    response_status: Optional[int]
-    error_message: Optional[str]
-    attempted_at: datetime
-
-
-class EventDetailResponse(BaseModel):
-    id: UUID
-    endpoint_id: UUID
-    idempotency_key: str
-    status: str
-    attempt_count: int
-    next_retry_at: datetime
-    created_at: datetime
-    payload: Dict[str, Any]
-    attempts: List[DeliveryAttemptOut]
-
-
 @app.get(
     "/events/{event_id}",
     response_model=EventDetailResponse,
 )
 def get_event_details(event_id: UUID):
-    """
-    Returns the current status of an event along with the full audit log
-    of every delivery attempt from the delivery_attempts table.
-    """
+    """Returns event details along with all chronological delivery attempts."""
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -232,10 +304,7 @@ def get_event_details(event_id: UUID):
     response_model=EventIngestResponse,
 )
 def replay_event(event_id: UUID):
-    """
-    Resets a failed event back to 'pending' so the background worker
-    picks it up and delivers it again without creating a duplicate event.
-    """
+    """Resets an event back to 'pending' so the background worker re-delivers it."""
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(

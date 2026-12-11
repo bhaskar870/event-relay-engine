@@ -11,7 +11,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application source files
+# Copy application source files and frontend dashboard
 COPY main.py worker.py receiver.py schema.sql ./
+COPY static/ ./static/
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
